@@ -1,0 +1,561 @@
+/***********************************************************************
+ *  FOOD TRUCK TEMP/MOISTURE LOGGER (ESP32-S3 + DS1307 + SHT31 + WS2812)
+ *  + VOC (odour) sensor on GPIO7 (ADC1_CH6) in mV with AIR/FRESH calibration
+ *  + Safe RTC reads + "Set RTC = my time" button (client local time)
+ ***********************************************************************/
+
+#include <Arduino.h>
+#include <Wire.h>
+#include <WiFi.h>
+#include <WebServer.h>
+#include <DNSServer.h>
+#include <FFat.h>
+#include <Adafruit_NeoPixel.h>
+#include <Adafruit_SHT31.h>
+#include <RTClib.h>
+#include "esp_sleep.h"
+#include <math.h>
+
+/* --------------------------- CONFIG --------------------------- */
+#define I2C_SDA         8
+#define I2C_SCL         9
+#define LED_PIN         12
+#define VOC_PIN         7   // ADC1_CH6 (3.3V safe)
+
+static const char* AP_SSID = "TruckLogger";
+#define AP_BOOT_WINDOW_MS   60000UL
+#define AP_IDLE_TIMEOUT_MS  60000UL
+
+#define LOG_INTERVAL_MS     60000UL
+static const char* LOG_FILE = "/log.csv";
+static const char* VOC_CFG  = "/voc.cfg";
+#define DASH_LAST_LINES     20
+
+#define LED_PIXELS          1
+#define LED_BASE_BRIGHTNESS 80
+
+#define SHT31_ADDR          0x44
+#define DNS_PORT            53
+
+#define DBG(fmt, ...)  Serial.printf("[DBG] " fmt, ##__VA_ARGS__)
+#define ERR(fmt, ...)  Serial.printf("[ERR] " fmt, ##__VA_ARGS__)
+#ifndef M_PI
+#define M_PI 3.14159265358979323846
+#endif
+
+/* ---------------- VOC calibration types (placed early) -------- */
+enum CalMode { CAL_NONE=0, CAL_AIR, CAL_FRESH };
+static void calBegin(CalMode m, uint32_t seconds);
+static void calService();
+static void calLoad();
+
+/* --------------------------- GLOBALS --------------------------- */
+Adafruit_SHT31 sht31 = Adafruit_SHT31();
+RTC_DS1307 rtc;
+Adafruit_NeoPixel led(LED_PIXELS, LED_PIN, NEO_GRB + NEO_KHZ800);
+
+WebServer server(80);
+DNSServer dnsServer;
+
+bool apOn = false;
+unsigned long apStartMillis = 0;
+unsigned long lastHttpActivityMillis = 0;
+unsigned long nextLogMillis = 0;
+
+/* ====================== LED ENGINE (SIMPLE) ====================== */
+enum LedBase : uint8_t { BASE_OFF=0, BASE_AP_BREATH };
+enum LedEff  : uint8_t { EFF_NONE=0, EFF_BLINK, EFF_FADE };
+
+static LedBase baseMode = BASE_OFF;
+
+static LedEff  effType = EFF_NONE;
+static uint32_t effStart = 0, effDur = 0;
+static uint8_t effR=0, effG=0, effB=0;
+static uint8_t effBlinkRepeat = 0, effBlinkTotal = 0;
+static uint16_t effOnMs = 0, effOffMs = 0;
+
+static inline float easeIO(float t) { return 0.5f * (1.0f - cosf(t * (float)M_PI)); }
+static inline void ledWrite(uint8_t r, uint8_t g, uint8_t b) { led.setPixelColor(0, led.Color(r, g, b)); led.show(); }
+static inline void ledOff() { led.clear(); led.show(); }
+
+static void ledStartBlink(uint8_t r, uint8_t g, uint8_t b, uint8_t repeats, uint16_t onMs=140, uint16_t offMs=140) {
+  if (effType != EFF_NONE) return;
+  effType = EFF_BLINK; effStart = millis(); effDur = (uint32_t)(repeats) * (onMs + offMs);
+  effR=r; effG=g; effB=b; effBlinkRepeat = 0; effBlinkTotal = repeats; effOnMs = onMs; effOffMs = offMs;
+}
+static void ledStartFade(uint8_t r, uint8_t g, uint8_t b, uint16_t durMs=600) {
+  if (effType != EFF_NONE) return;
+  effType = EFF_FADE; effStart = millis(); effDur = durMs; effR=r; effG=g; effB=b;
+}
+static void ledSetBase(LedBase m) { baseMode = m; }
+
+static void ledTick() {
+  uint32_t now = millis();
+  if (effType == EFF_BLINK) {
+    uint32_t elapsed = now - effStart;
+    if (elapsed >= effDur) { effType = EFF_NONE; if (baseMode == BASE_OFF) ledOff(); return; }
+    uint32_t cycle = effOnMs + effOffMs;
+    uint32_t inCycle = elapsed % cycle;
+    if (inCycle < effOnMs) ledWrite(effR, effG, effB); else ledOff();
+    return;
+  }
+  if (effType == EFF_FADE) {
+    uint32_t elapsed = now - effStart;
+    if (elapsed >= effDur) { effType = EFF_NONE; if (baseMode == BASE_OFF) ledOff(); return; }
+    float x = easeIO((float)elapsed / (float)effDur);
+    uint8_t r = (uint8_t)(effR * x), g = (uint8_t)(effG * x), b = (uint8_t)(effB * x);
+    ledWrite(r,g,b);
+    return;
+  }
+  if (baseMode == BASE_AP_BREATH) {
+    const float period = 1600.0f;
+    float phase = fmodf((float)(now % (uint32_t)period), period) / period;
+    float s = 0.10f + 0.90f * easeIO(phase);
+    uint8_t r=0, g=(uint8_t)(30*s), b=(uint8_t)(255*s);
+    ledWrite(r,g,b);
+  } else {
+    ledOff();
+  }
+}
+
+static inline void blink_pink2()    { ledStartBlink(255,  60, 160, 2); }
+static inline void blink_violet2()  { ledStartBlink(180,   0, 255, 2); }
+static inline void blink_green1()   { ledStartBlink(  0, 255,  40, 1, 130, 120); }
+static inline void blink_red1()     { ledStartBlink(255,   0,   0, 1, 200, 120); }
+static inline void blink_orange2()  { ledStartBlink(255, 120,   0, 2); }
+static inline void fade_sky()       { ledStartFade  ( 60, 200, 255, 600); }
+
+/* ====================== HW / FS / LOGGING ====================== */
+static void setupI2C() {
+  Wire.begin(I2C_SDA, I2C_SCL);
+  Wire.setClock(100000);               // standard mode; stable with DS1307
+  DBG("I2C SDA=%d SCL=%d\n", I2C_SDA, I2C_SCL);
+}
+static bool setupRTC() {
+  if (!rtc.begin()) { ERR("RTC begin failed\n"); return false; }
+  if (!rtc.isrunning()) ERR("RTC not running (but proceeding)\n");
+  DateTime n = rtc.now();
+  DBG("RTC IST (raw): %04d-%02d-%02d %02d:%02d:%02d\n", n.year(),n.month(),n.day(),n.hour(),n.minute(),n.second());
+  return true;
+}
+static bool setupSHT31() {
+  if (!sht31.begin(SHT31_ADDR)) { ERR("SHT31 not found 0x%02X\n", SHT31_ADDR); return false; }
+  sht31.heater(false);
+  DBG("SHT31 OK (heater off)\n");
+  return true;
+}
+static void setupLED() {
+  led.begin();
+  led.setBrightness(LED_BASE_BRIGHTNESS);
+  ledOff();
+  DBG("LED ready pin=%d brightness=%d\n", LED_PIN, LED_BASE_BRIGHTNESS);
+}
+
+/* ---- Safe RTC read: reject nonsense and fall back to last good ---- */
+static bool haveLastGood=false;
+static DateTime lastGoodRTC;
+static uint32_t lastGoodMillis=0;
+
+static bool rtcFieldsValid(const DateTime& dt){
+  if (dt.year()  < 2020 || dt.year()  > 2038) return false;
+  if (dt.month() < 1    || dt.month() > 12  ) return false;
+  if (dt.day()   < 1    || dt.day()   > 31  ) return false;
+  if (dt.hour()  > 23)  return false;
+  if (dt.minute()> 59)  return false;
+  if (dt.second()> 59)  return false;
+  return true;
+}
+static DateTime nowSafe(){
+  DateTime dt = rtc.now();
+  if (rtcFieldsValid(dt)) { lastGoodRTC=dt; lastGoodMillis=millis(); haveLastGood=true; return dt; }
+  delay(3);
+  dt = rtc.now();
+  if (rtcFieldsValid(dt)) { lastGoodRTC=dt; lastGoodMillis=millis(); haveLastGood=true; return dt; }
+  if (haveLastGood){
+    uint32_t delta = millis()-lastGoodMillis;
+    return lastGoodRTC + TimeSpan(delta/1000);
+  }
+  return DateTime(2025,1,1,0,0,0); // benign default
+}
+
+/* ---- VOC state/persist ---- */
+static float vocEMA = NAN;
+static int baseAirMv = 650;  // default clean-air baseline
+static int freshMv   = -1;   // set after FRESH calibration
+
+// calibration window
+static CalMode calMode = CAL_NONE;
+static uint32_t calStart = 0, calWindowMs = 0;
+static const int WIN = 10;
+static int winBuf[WIN]; static int winCount=0;
+static int bestRange=10000, bestAvg=0;
+
+static void calResetWindow(){ winCount=0; bestRange=10000; bestAvg=0; }
+static void calPersist(){ File f=FFat.open(VOC_CFG, FILE_WRITE, true); if(!f){ERR("VOC save fail\n"); return;} f.printf("%d,%d\n", baseAirMv, freshMv); f.close(); }
+static void calLoad(){ if(!FFat.exists(VOC_CFG)) return; File f=FFat.open(VOC_CFG, FILE_READ); if(!f) return; String s=f.readStringUntil('\n'); f.close(); int p=s.indexOf(','); if(p>0){ baseAirMv=s.substring(0,p).toInt(); freshMv=s.substring(p+1).toInt(); } }
+
+/* FFat init + header */
+static bool initFS() {
+  if (!FFat.begin(true)) { ERR("FFat mount/format failed\n"); return false; }
+  DBG("FFat Total=%u KB Used=%u KB\n", (unsigned)(FFat.totalBytes()/1024), (unsigned)(FFat.usedBytes()/1024));
+  if (!FFat.exists(LOG_FILE)) {
+    File f = FFat.open(LOG_FILE, FILE_WRITE);
+    if (!f) { ERR("Create %s failed\n", LOG_FILE); return false; }
+    f.println("Time_IST,Temp_'C,RH_%,Freshness,ADC_mV"); f.flush(); f.close();
+  } else {
+    File f = FFat.open(LOG_FILE, FILE_READ);
+    if (!f) { ERR("Open %s failed\n", LOG_FILE); return false; }
+    if (f.size()==0) {
+      f.close();
+      File w = FFat.open(LOG_FILE, FILE_WRITE);
+      if (!w) { ERR("Recreate %s failed\n", LOG_FILE); return false; }
+      w.println("Time_IST,Temp_'C,RH_%,Freshness,ADC_mV"); w.flush(); w.close();
+    } else f.close();
+  }
+  calLoad();
+  return true;
+}
+
+/* CSV stamp: YYYY-MM-DD-HH-mm (IST already on RTC) */
+static String nowISTStampMinute() {
+  DateTime now = nowSafe();
+  char buf[24];
+  snprintf(buf, sizeof(buf), "%04d-%02d-%02d-%02d-%02d",
+           now.year(), now.month(), now.day(), now.hour(), now.minute());
+  return String(buf);
+}
+static String nowISTWithSec() {
+  DateTime now = nowSafe();
+  char buf[24];
+  snprintf(buf, sizeof(buf), "%04d-%02d-%02d %02d:%02d:%02d",
+           now.year(), now.month(), now.day(), now.hour(), now.minute(), now.second());
+  return String(buf);
+}
+
+static bool readSensors(float &t, float &h) {
+  t = sht31.readTemperature(); h = sht31.readHumidity();
+  return !(isnan(t) || isnan(h));
+}
+static bool appendLogLine(const String& line) {
+  File f = FFat.open(LOG_FILE, FILE_APPEND);
+  if (!f) { ERR("Open %s append failed\n", LOG_FILE); return false; }
+  size_t n = f.println(line); f.flush(); f.close();
+  DBG("Wrote %u bytes\n", (unsigned)n);
+  return (n>0);
+}
+
+/* Flash usage in percent */
+static float fsUsedPct() {
+  size_t total = FFat.totalBytes(), used = FFat.usedBytes();
+  if (total == 0) return 0.0f;
+  return 100.0f * (float)used / (float)total;
+}
+
+/* ===== VOC reading / smoothing ===== */
+static int analogMedian5(int pin){
+  int v[5]; for(int i=0;i<5;i++){ v[i]=analogReadMilliVolts(pin); delayMicroseconds(500); }
+  for(int i=0;i<5;i++) for(int j=i+1;j<5;j++) if(v[j]<v[i]){int t=v[i]; v[i]=v[j]; v[j]=t;}
+  return v[2];
+}
+static int readVOCmV(){
+  int med = analogMedian5(VOC_PIN);
+  if (isnan(vocEMA)) vocEMA = med;
+  else               vocEMA = 0.8f*vocEMA + 0.2f*med;
+  return (int)roundf(vocEMA);
+}
+static String freshnessLabel(int vocMv){
+  int ref = (freshMv>0 ? freshMv : baseAirMv);
+  if (ref <= 0) ref = 650;
+  ref = max(ref, baseAirMv);
+  float pct = (vocMv - ref) * 100.0f / (float)ref;
+  if (pct >= 30.0f) return "Likely Spoiled";
+  if (pct >= 15.0f) return "Spoiling";
+  return "Fresh";
+}
+
+/* ===== VOC calibration service ===== */
+static void calFinish(){
+  int picked = (bestRange<10000)? bestAvg : readVOCmV();
+  if (calMode==CAL_AIR)  baseAirMv = picked;
+  if (calMode==CAL_FRESH) freshMv  = picked;
+  calPersist();
+  DBG("Calibration done: %s=%d mV (bestRange=%d)\n", (calMode==CAL_AIR?"AIR":"FRESH"), picked, bestRange);
+  calMode = CAL_NONE;
+}
+static void calBegin(CalMode m, uint32_t seconds) {
+  calMode = m; calWindowMs = seconds*1000UL; calStart = millis();
+  winCount=0; bestRange=10000; bestAvg=0;
+  DBG("Calibration start: mode=%s, dur=%lus\n", (m==CAL_AIR?"AIR":"FRESH"), (unsigned long)seconds);
+}
+static void calService(){
+  if (calMode==CAL_NONE) return;
+  uint32_t now = millis();
+  if ((now - calStart) >= calWindowMs){ calFinish(); return; }
+  int mv = readVOCmV();
+  if (winCount < WIN){ winBuf[winCount++] = mv; return; }
+  int mn=10000,mx=-10000,sum=0;
+  for(int i=0;i<WIN;i++){ mn=min(mn,winBuf[i]); mx=max(mx,winBuf[i]); sum+=winBuf[i]; }
+  int range = mx-mn;
+  if (range <= 10){ bestRange=range; bestAvg=sum/WIN; calFinish(); return; }
+  if (range < bestRange){ bestRange=range; bestAvg=sum/WIN; }
+  for(int i=1;i<WIN;i++) winBuf[i-1]=winBuf[i];
+  winBuf[WIN-1]=mv;
+}
+
+/* ====== SAMPLE & LOG (structure preserved; adds VOC) ====== */
+static bool doSampleAndLog() {
+  float t=NAN,h=NAN; bool ok = readSensors(t,h);
+  int voc = readVOCmV();
+  String fresh = freshnessLabel(voc);
+
+  String csv = nowISTStampMinute() + "," +
+               (ok?String(t,2):"nan") + "," +
+               (ok?String(h,2):"nan") + "," +
+               fresh + "," +
+               String(voc);
+
+  bool wrote = appendLogLine(csv);
+  if (ok && wrote) DBG("LOG OK: %s\n", csv.c_str());
+  else ERR("LOG WARN/FAIL: %s\n", csv.c_str());
+  return ok && wrote;
+}
+
+static String readLastLines(const char* path, size_t linesWanted) {
+  if (!FFat.exists(path)) return String("");
+  File f = FFat.open(path, FILE_READ); if (!f) return String("");
+  const size_t maxTail = 4096; size_t size = f.size();
+  size_t readFrom = (size>maxTail)? size-maxTail : 0; f.seek(readFrom);
+  String data; while (f.available()) data += (char)f.read(); f.close();
+  int count=0; for (int i=data.length()-1; i>=0; --i) {
+    if (data[i]=='\n') { count++; if (count>(int)linesWanted) { data.remove(0,i+1); break; } }
+  }
+  return data;
+}
+
+/* ====================== WIFI / DASHBOARD ====================== */
+static inline void markHttpActivity() { lastHttpActivityMillis = millis(); }
+
+static String htmlPage() {
+  String s;
+  s += "<!DOCTYPE html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width, initial-scale=1'>";
+  s += "<title>Food Truck Logger</title>";
+  s += "<style>body{font-family:system-ui,-apple-system,Segoe UI,Roboto,Arial;margin:16px;line-height:1.5}";
+  s += ".card{border:1px solid #ddd;border-radius:12px;padding:16px;margin-bottom:16px;box-shadow:0 1px 3px rgba(0,0,0,.06)}";
+  s += "button,a.btn{display:inline-block;padding:10px 14px;border-radius:10px;border:1px solid #222;text-decoration:none;color:#222;background:#f7f7f7;margin-right:8px}";
+  s += "pre{white-space:pre-wrap;font-family:ui-monospace,Consolas,monospace;background:#fafafa;border-radius:10px;padding:10px;border:1px solid #eee}";
+  s += ".muted{color:#666;font-size:.9em}</style></head><body>";
+  s += "<div class='card'><h2>Food Truck Logger</h2>";
+  s += "<div><strong>RTC (IST):</strong> <span id='rtc'>--</span></div>";
+  s += "<div><strong>Temperature:</strong> <span id='temp'>--</span> &deg;C</div>";
+  s += "<div><strong>Humidity:</strong> <span id='rh'>--</span> %RH</div>";
+  s += "<div><strong>VOC:</strong> <span id='voc'>--</span> mV</div>";
+  s += "<div><strong>Freshness:</strong> <span id='fresh'>--</span></div>";
+  s += "<div><strong>Flash used:</strong> <span id='flash'>--</span> %</div>";
+  s += "<p><a class='btn' href='/download'>Download CSV</a>";
+  s += "<a class='btn' href='/reset' onclick='return confirm(\"Erase all logs?\")'>Erase Logs</a>";
+  s += "<button class='btn' onclick=\"fetch('/cal_air');alert('AIR calibration started (1 min)');\">Calibrate AIR (1m)</button>";
+  s += "<button class='btn' onclick=\"fetch('/cal_fresh');alert('FRESH calibration started (30 min)');\">Calibrate FRESH (30m)</button>";
+  s += "<button class='btn' onclick='setRTCNow()'>Set RTC = my time</button></p></div>";
+  s += "<div class='card'><h3>Recent log lines (last " + String(DASH_LAST_LINES) + ")</h3><pre id='tail'>Loading…</pre></div>";
+  s += "<div class='muted'>AP turns off after 60s without dashboard activity. Device keeps logging.</div>";
+  s += "<script>";
+  s += "function setRTCNow(){const d=new Date();const u=`/set_rtc?y=${d.getFullYear()}&mo=${d.getMonth()+1}&d=${d.getDate()}&h=${d.getHours()}&mi=${d.getMinutes()}&s=${d.getSeconds()}`;fetch(u).then(r=>r.text()).then(t=>{alert(t);}).catch(()=>alert('Failed'));}";
+  s += "async function fetchStatus(){try{const r=await fetch('/status');if(r.ok){const j=await r.json();";
+  s += "document.getElementById('rtc').textContent=j.rtc;";
+  s += "document.getElementById('temp').textContent=j.temp;";
+  s += "document.getElementById('rh').textContent=j.rh;";
+  s += "document.getElementById('voc').textContent=j.voc;";
+  s += "document.getElementById('fresh').textContent=j.fresh;";
+  s += "document.getElementById('flash').textContent=j.fs_used_pct;";
+  s += "}}catch(e){}}";
+  s += "async function fetchTail(){try{const r=await fetch('/tail');if(r.ok){document.getElementById('tail').textContent=await r.text();}}catch(e){}}";
+  s += "fetchStatus(); fetchTail(); setInterval(fetchStatus,2000); setInterval(fetchTail,10000);";
+  s += "</script></body></html>";
+  return s;
+}
+
+/* Routes */
+static void handleRoot()    { markHttpActivity(); server.send(200, "text/html", htmlPage()); }
+static void handleStatus()  {
+  markHttpActivity();
+  float tC, rh; bool ok = readSensors(tC, rh);
+  int voc = readVOCmV();
+  String fresh = freshnessLabel(voc);
+  String rtcStr = nowISTWithSec();
+  float pct = fsUsedPct();
+
+  String json = String("{\"rtc\":\"") + rtcStr + "\","
+               + "\"temp\":\"" + (ok?String(tC,2):"nan") + "\","
+               + "\"rh\":\""   + (ok?String(rh,2):"nan") + "\","
+               + "\"fs_used_pct\":\"" + String(pct,1) + "\","
+               + "\"voc\":\""  + String(voc) + "\","
+               + "\"fresh\":\"" + fresh + "\"}";
+  server.send(200, "application/json", json);
+}
+static void handleTail()    { String last = readLastLines(LOG_FILE, DASH_LAST_LINES);
+                              server.send(200, "text/plain", last.length()? last : String("No data yet…")); }
+static void handleDownload(){
+  if (!FFat.exists(LOG_FILE)) { server.send(404, "text/plain", "No log file."); return; }
+  File f = FFat.open(LOG_FILE, FILE_READ);
+  if (!f) { server.send(500, "text/plain", "Failed to open file."); return; }
+  fade_sky();
+  server.sendHeader("Content-Type", "text/csv");
+  server.sendHeader("Content-Disposition", "attachment; filename=log.csv");
+  server.streamFile(f, "text/csv"); f.close();
+}
+static void handleReset()   {
+  bool ok = true;
+  if (FFat.exists(LOG_FILE)) ok = FFat.remove(LOG_FILE);
+  if (ok) { File f = FFat.open(LOG_FILE, FILE_WRITE);
+            if (f) { f.println("Time_IST,Temp_'C,RH_%,Freshness,ADC_mV"); f.flush(); f.close(); } else ok=false; }
+  blink_orange2();
+  server.sendHeader("Location", "/", true); server.send(302, "text/plain", "");
+}
+
+/* --- Set RTC from client local clock (no conversion) --- */
+static void handleSetRTC(){
+  int y  = server.hasArg("y")  ? server.arg("y").toInt()  : 0;
+  int mo = server.hasArg("mo") ? server.arg("mo").toInt() : 0;
+  int d  = server.hasArg("d")  ? server.arg("d").toInt()  : 0;
+  int h  = server.hasArg("h")  ? server.arg("h").toInt()  : 0;
+  int mi = server.hasArg("mi") ? server.arg("mi").toInt() : 0;
+  int s  = server.hasArg("s")  ? server.arg("s").toInt()  : 0;
+  if (y<2020||y>2038||mo<1||mo>12||d<1||d>31||h<0||h>23||mi<0||mi>59||s<0||s>59){
+    server.send(400,"text/plain","Bad params"); return;
+  }
+  DateTime dt(y,mo,d,h,mi,s);
+  rtc.adjust(dt);
+  lastGoodRTC = dt; lastGoodMillis = millis(); haveLastGood = true;
+  server.send(200,"text/plain","RTC set");
+}
+
+/* Calibration routes */
+static void handleCalAir()   { calBegin(CAL_AIR,   60);     server.send(200,"text/plain","AIR calibration started"); }
+static void handleCalFresh() { calBegin(CAL_FRESH, 30*60);  server.send(200,"text/plain","FRESH calibration started"); }
+
+static void handleProbe()   { handleRoot(); }
+static void handleNotFound(){
+  server.sendHeader("Location", String("http://")+WiFi.softAPIP().toString(), true);
+  server.send(302, "text/plain", "");
+}
+
+/* AP control */
+static void startAP() {
+  if (apOn) return;
+  WiFi.persistent(false); WiFi.setSleep(true); WiFi.mode(WIFI_AP);
+  if (!WiFi.softAP(AP_SSID)) { ERR("softAP start failed\n"); return; }
+  IPAddress apIP = WiFi.softAPIP();
+  DBG("AP SSID=%s IP=%s\n", AP_SSID, apIP.toString().c_str());
+
+  dnsServer.start(DNS_PORT, "*", apIP);
+  server.on("/", handleRoot);
+  server.on("/status",   HTTP_GET, handleStatus);
+  server.on("/tail",     HTTP_GET, handleTail);
+  server.on("/download", HTTP_GET, handleDownload);
+  server.on("/reset",    HTTP_GET, handleReset);
+  server.on("/set_rtc",  HTTP_GET, handleSetRTC);
+  server.on("/cal_air",  HTTP_GET, handleCalAir);
+  server.on("/cal_fresh",HTTP_GET, handleCalFresh);
+  server.on("/generate_204", handleProbe);
+  server.on("/hotspot-detect.html", handleProbe);
+  server.on("/ncsi.txt", handleProbe);
+  server.onNotFound(handleNotFound);
+  server.begin();
+
+  apOn = true; apStartMillis = millis(); lastHttpActivityMillis = apStartMillis;
+  ledSetBase(BASE_AP_BREATH);
+}
+static void stopAP() {
+  if (!apOn) return;
+  server.stop(); dnsServer.stop(); WiFi.softAPdisconnect(true); WiFi.mode(WIFI_OFF);
+  apOn = false; ledSetBase(BASE_OFF);
+}
+
+/* ====================== SLEEP & SCHEDULING ====================== */
+static void goLightSleepMS(uint32_t ms) {
+  if (ms < 50) { delay(ms); return; }
+  ledSetBase(BASE_OFF); effType = EFF_NONE; ledOff();
+  WiFi.mode(WIFI_OFF);
+  DBG("Light sleep %u ms\n", (unsigned)ms);
+  esp_sleep_enable_timer_wakeup((uint64_t)ms * 1000ULL);
+  esp_light_sleep_start();
+}
+static unsigned long scheduleFirstLog() {
+  DateTime now = nowSafe(); uint8_t sec = now.second();
+  uint16_t waitMs = (uint16_t)((60 - (sec % 60)) * 1000);
+  if (waitMs < 500) waitMs = 500;
+  DBG("First log in ~%u ms (sec=%u)\n", waitMs, sec);
+  return millis() + waitMs;
+}
+
+/* ====================== AP SERVICE LOOP ====================== */
+static void serviceAP() {
+  if (!apOn) return;
+  dnsServer.processNextRequest();
+  server.handleClient();
+
+  uint32_t now = millis();
+  uint16_t staCount = WiFi.softAPgetStationNum();
+
+  if (staCount == 0) {
+    if (now - apStartMillis >= AP_BOOT_WINDOW_MS) { DBG("AP off: no clients in boot window\n"); stopAP(); }
+    else ledSetBase(BASE_AP_BREATH);
+  } else {
+    if (now - lastHttpActivityMillis >= AP_IDLE_TIMEOUT_MS) { DBG("AP off: idle 60s\n"); stopAP(); }
+    else ledSetBase(BASE_AP_BREATH);
+  }
+}
+
+/* ============================ SETUP/LOOP ============================ */
+void setup() {
+  Serial.begin(115200);
+  delay(200);
+  DBG("\nBOOT ----\n");
+
+  setupLED();
+  blink_pink2(); uint32_t t0 = millis(); while (millis() - t0 < 700) { ledTick(); delay(5); }
+
+  setupI2C();
+  bool rtcOK = setupRTC();
+  bool shtOK = setupSHT31();
+  bool fsOK  = initFS();
+
+  analogSetPinAttenuation(VOC_PIN, ADC_11db);  // for mV range
+
+  if (rtcOK && shtOK && fsOK) { blink_violet2(); }
+  else                         { blink_red1(); }
+  t0 = millis(); while (millis() - t0 < 700) { ledTick(); delay(5); }
+
+  startAP();
+  nextLogMillis = scheduleFirstLog();
+}
+
+void loop() {
+  serviceAP();
+
+  calService();   // lightweight
+
+  ledTick();
+
+  unsigned long now = millis();
+  if ((long)(now - nextLogMillis) >= 0) {
+    bool ok = doSampleAndLog();
+    if (ok) blink_green1(); else blink_red1();
+    nextLogMillis = now + LOG_INTERVAL_MS;
+  }
+
+  if (!apOn) {
+    now = millis();
+    if ((long)(nextLogMillis - now) > 0) {
+      uint32_t guard = 300;
+      if ((long)(nextLogMillis - now) > (long)guard && effType == EFF_NONE) {
+        uint32_t sleepMs = (uint32_t)(nextLogMillis - now - 5);
+        goLightSleepMS(sleepMs);
+      } else {
+        delay(5);
+      }
+    }
+  } else {
+    delay(1);
+  }
+}

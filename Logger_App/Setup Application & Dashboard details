@@ -1,0 +1,16 @@
+pyinstaller TruckLoggerClient.py `
+  --name "AmiSense TruckLogger" `
+  --onefile `
+  --windowed `
+  --noconfirm `
+  --clean `
+  --icon icon.ico `
+  --collect-data matplotlib `
+  --collect-data certifi `
+  --runtime-tmpdir "%LOCALAPPDATA%\AmiSenseRuntime"
+
+Drive Link for Windows version of Setup Application - 
+https://drive.google.com/file/d/1fxr1cmBLyvqauWpYw7EHLAu3NCg2YVAD/
+
+Dashboard for Post Analysis - 
+https://freshness-logger.neophyte.live/
